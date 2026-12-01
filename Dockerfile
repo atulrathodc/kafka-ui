@@ -1,50 +1,72 @@
-# syntax=docker/dockerfile:1
+FROM provectuslabs/kafka-ui:latest AS kafka-ui
 
-# =============================================================================
-# Kafka UI (provectus/kafka-ui) — multi-stage build
-# =============================================================================
-# Stage 1: download the pre-built Spring Boot fat jar from the official release.
-# Stage 2: run it inside a small, non-root JRE image.
-# =============================================================================
+FROM apache/kafka:latest
 
-# ---- Build stage: fetch the release jar -------------------------------------
-FROM eclipse-temurin:21-jre AS download
-LABEL org.opencontainers.image.title="kafka-ui"
-LABEL org.opencontainers.image.source="https://github.com/provectus/kafka-ui"
+USER root
+RUN apk add --no-cache nginx && \
+    mkdir -p /opt/kafka/logs /etc/kafkaui && \
+    chown -R appuser:appuser /opt/kafka/logs /opt/kafka/config /var/lib/kafka /etc/kafka /mnt/shared/config /usr/logs /etc/kafkaui /var/lib/nginx /var/log/nginx && \
+    printf '%s\n' \
+      'kafka:' \
+      '  clusters:' \
+      '    - name: local' \
+      '      bootstrapServers: 127.0.0.1:9092' \
+      > /etc/kafkaui/dynamic_config.yaml && \
+    chown appuser:appuser /etc/kafkaui/dynamic_config.yaml && \
+    printf '%s\n' \
+      'worker_processes auto;' \
+      'pid /tmp/nginx.pid;' \
+      'error_log /tmp/nginx-error.log warn;' \
+      'events { worker_connections 1024; }' \
+      'http {' \
+      '    include /etc/nginx/mime.types;' \
+      '    default_type application/octet-stream;' \
+      '    server_tokens off;' \
+      '    client_max_body_size 50m;' \
+      '    client_body_temp_path /tmp/nginx_client_body;' \
+      '    proxy_temp_path /tmp/nginx_proxy;' \
+      '    fastcgi_temp_path /tmp/nginx_fastcgi;' \
+      '    uwsgi_temp_path /tmp/nginx_uwsgi;' \
+      '    scgi_temp_path /tmp/nginx_scgi;' \
+      '    access_log off;' \
+      '    map $http_upgrade $connection_upgrade { default upgrade; "" close; }' \
+      '    server {' \
+      '        listen 0.0.0.0:7860;' \
+      '        listen 0.0.0.0:8080;' \
+      '        listen 0.0.0.0:3000;' \
+      '        location / {' \
+      '            proxy_pass http://127.0.0.1:8081;' \
+      '            proxy_http_version 1.1;' \
+      '            proxy_read_timeout 3600s;' \
+      '            proxy_set_header Host $http_host;' \
+      '            proxy_set_header X-Real-IP $remote_addr;' \
+      '            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+      '            proxy_set_header Upgrade $http_upgrade;' \
+      '            proxy_set_header Connection $connection_upgrade;' \
+      '            proxy_hide_header X-Frame-Options;' \
+      '        }' \
+      '    }' \
+      '}' > /etc/nginx/nginx.conf
 
-# Override to pin a specific release, e.g. v0.7.2
-ARG KAFKA_UI_VERSION=v0.7.2
-ARG JAR_URL="https://github.com/provectus/kafka-ui/releases/download/${KAFKA_UI_VERSION}/kafka-ui-api-${KAFKA_UI_VERSION}.jar"
+COPY --from=kafka-ui /kafka-ui-api.jar /kafka-ui-api.jar
+USER appuser
 
-ENV KAFKA_UI_VERSION=${KAFKA_UI_VERSION}
-WORKDIR /build
+ENV PATH="${PATH}:/opt/kafka/bin" \
+    DYNAMIC_CONFIG_ENABLED=true \
+    KAFKA_HEAP_OPTS="-Xms256m -Xmx512m" \
+    KAFKA_NODE_ID=1 \
+    KAFKA_PROCESS_ROLES=broker,controller \
+    KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093 \
+    KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:9092 \
+    KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+    KAFKA_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:9093 \
+    KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+    KAFKA_LOG_DIRS=/var/lib/kafka/data
 
-RUN --mount=type=cache,target=/root/.cache/download \
-    curl -fL --retry 3 --retry-delay 2 -o kafka-ui-api.jar "${JAR_URL}" && \
-    echo "Downloaded Kafka UI ${KAFKA_UI_VERSION}"
+EXPOSE 7860 8080 3000
 
-# ---- Runtime stage: lean JRE, non-root user --------------------------------
-FROM eclipse-temurin:21-jre
-
-# JVM tuning for containerized use. Override at runtime if needed, e.g.
-#   -e JAVA_OPTS="-Xms256m -Xmx512m"
-ENV JAVA_OPTS="-XX:MaxRAMPercentage=75 -XX:+UseContainerSupport"
-# Kafka UI listens on this port. Override with KAFKA_UI_SERVER_PORT if needed.
-ENV KAFKA_UI_SERVER_PORT=8080
-
-# Create a non-root user to run the application.
-RUN groupadd --system kafkaui && \
-    useradd --system --gid kafkaui --home-dir /home/kafkaui kafkaui
-
-COPY --from=download /build/kafka-ui-api.jar /opt/kafka-ui/kafka-ui.jar
-
-USER kafkaui
-WORKDIR /opt/kafka-ui
-
-EXPOSE 8080
-
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD ["sh", "-c", "exec curl -fsS -o /dev/null http://127.0.0.1:${KAFKA_UI_SERVER_PORT}/ || exit 1"]
-
-# Start the app, passing through any JVM options and the configured port.
-CMD ["sh", "-c", "exec java $JAVA_OPTS -jar /opt/kafka-ui/kafka-ui.jar --server.port=${KAFKA_UI_SERVER_PORT}"]
+CMD ["/bin/sh", "-c", "nginx -e /tmp/nginx-error.log && (for v in $(env | sed -n 's/^\\(KAFKA_CLUSTERS_[^=]*\\)=.*/\\1/p'); do unset \"$v\"; done; exec /etc/kafka/docker/run) & KAFKA_PID=$!; until nc -z 127.0.0.1 9092; do kill -0 \"$KAFKA_PID\" 2>/dev/null || exit 1; sleep 1; done; exec java --add-opens java.rmi/javax.rmi.ssl=ALL-UNNAMED ${JAVA_OPTS:--Xms128m -Xmx512m} -jar /kafka-ui-api.jar --server.port=8081 --server.address=127.0.0.1"]
