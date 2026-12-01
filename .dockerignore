@@ -1,0 +1,23 @@
+# Version control
+.git
+.gitignore
+
+# Editor / IDE
+.vscode
+.idea
+*.iml
+*.ipr
+*.iws
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Build / cache
+target
+build
+.tmp
+*.log
+
+# Mini workspace
+.mini
