@@ -3,14 +3,16 @@ FROM provectuslabs/kafka-ui:latest AS kafka-ui
 FROM apache/kafka:latest
 
 USER root
-RUN apk add --no-cache nginx && \
+RUN apk add --no-cache nginx websocat && \
     mkdir -p /opt/kafka/logs /etc/kafkaui && \
     chown -R appuser:appuser /opt/kafka/logs /opt/kafka/config /var/lib/kafka /etc/kafka /mnt/shared/config /usr/logs /etc/kafkaui /var/lib/nginx /var/log/nginx && \
     printf '%s\n' \
       'kafka:' \
       '  clusters:' \
-      '    - name: local' \
+      '    - name: kafka-dev' \
       '      bootstrapServers: 127.0.0.1:9092' \
+      '    - name: local' \
+      '      bootstrapServers: 127.0.0.1:9094' \
       > /etc/kafkaui/dynamic_config.yaml && \
     chown appuser:appuser /etc/kafkaui/dynamic_config.yaml && \
     printf '%s\n' \
@@ -53,14 +55,15 @@ USER appuser
 
 ENV PATH="${PATH}:/opt/kafka/bin" \
     DYNAMIC_CONFIG_ENABLED=true \
+    KAFKA_REMOTE_WS_URL="wss://kafka.buildurgent.com/ws" \
     KAFKA_HEAP_OPTS="-Xms256m -Xmx512m" \
     KAFKA_NODE_ID=1 \
     KAFKA_PROCESS_ROLES=broker,controller \
-    KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093 \
-    KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:9092 \
+    KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9094,CONTROLLER://0.0.0.0:9095 \
+    KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:9094 \
     KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
     KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
-    KAFKA_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:9093 \
+    KAFKA_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:9095 \
     KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
     KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
     KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
@@ -69,4 +72,4 @@ ENV PATH="${PATH}:/opt/kafka/bin" \
 
 EXPOSE 7860 8080 3000
 
-CMD ["/bin/sh", "-c", "nginx -e /tmp/nginx-error.log && (for v in $(env | sed -n 's/^\\(KAFKA_CLUSTERS_[^=]*\\)=.*/\\1/p'); do unset \"$v\"; done; exec /etc/kafka/docker/run) & KAFKA_PID=$!; until nc -z 127.0.0.1 9092; do kill -0 \"$KAFKA_PID\" 2>/dev/null || exit 1; sleep 1; done; exec java --add-opens java.rmi/javax.rmi.ssl=ALL-UNNAMED ${JAVA_OPTS:--Xms128m -Xmx512m} -jar /kafka-ui-api.jar --server.port=8081 --server.address=127.0.0.1"]
+CMD ["/bin/sh", "-c", "nginx -e /tmp/nginx-error.log && websocat -E -b -B 1048576 --ping-interval 30 --ping-timeout 60 tcp-l:127.0.0.1:9092 \"${KAFKA_REMOTE_WS_URL}\" & (for v in $(env | sed -n 's/^\\(KAFKA_CLUSTERS_[^=]*\\)=.*/\\1/p' ; echo KAFKA_REMOTE_WS_URL); do unset \"$v\"; done; exec /etc/kafka/docker/run) & KAFKA_PID=$!; until nc -z 127.0.0.1 9094; do kill -0 \"$KAFKA_PID\" 2>/dev/null || exit 1; sleep 1; done; exec java -Djava.net.preferIPv4Stack=true --add-opens java.rmi/javax.rmi.ssl=ALL-UNNAMED ${JAVA_OPTS:--Xms128m -Xmx512m} -jar /kafka-ui-api.jar --server.port=8081 --server.address=127.0.0.1"]
